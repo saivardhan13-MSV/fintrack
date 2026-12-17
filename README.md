@@ -27,7 +27,8 @@ GitHub OIDC → AWS IAM · Amazon ECR
 
 Every push runs the same gates in GitHub Actions and Jenkins. Only an image that passes all of
 them, from `main`, is published to Amazon ECR. CI authenticates to AWS with **GitHub OIDC**,
-so no AWS keys are stored anywhere.
+so no AWS keys are stored anywhere. This is verified in production: every merge to `main`
+publishes `fintrack:<git-sha>` to ECR automatically.
 
 ```mermaid
 flowchart LR
