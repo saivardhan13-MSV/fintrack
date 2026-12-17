@@ -15,20 +15,21 @@ renewals, flags price increases and warns before you overspend.
 take up to a minute to wake the server.)
 
 **Stack:** Python 3.12 · FastAPI · SQLAlchemy 2.0 · PostgreSQL / SQLite · Pydantic v2 ·
-JWT auth · Chart.js dashboard · pytest (58 tests, 98% coverage) · Git · Jenkins CI/CD ·
-Docker · ruff · mypy
+JWT auth · Chart.js dashboard · pytest (58 tests, 98% coverage) · Git · GitHub Actions ·
+Jenkinsfile · Docker · ruff · mypy
 
-**Delivery:** GitHub Actions · Jenkins · multi-stage Docker · hadolint · Trivy · Syft SBOM ·
+**Delivery:** GitHub Actions · Jenkinsfile · multi-stage Docker · hadolint · Trivy · Syft SBOM ·
 GitHub OIDC → AWS IAM · Amazon ECR
 
 ---
 
 ## Infrastructure & Delivery
 
-Every push runs the same gates in GitHub Actions and Jenkins. Only an image that passes all of
+GitHub Actions and a matching `Jenkinsfile` define the same gates. Only an image that passes all of
 them, from `main`, is published to Amazon ECR. CI authenticates to AWS with **GitHub OIDC**,
-so no AWS keys are stored anywhere. This is verified in production: every merge to `main`
-publishes `fintrack:<git-sha>` to ECR automatically.
+so no AWS keys are stored in GitHub. The GitHub Actions path has been run end to end: every merge to
+`main` publishes `fintrack:<git-sha>` to ECR automatically. The Jenkins pipeline has not been run
+against a Jenkins server yet. [What is tested vs. what needs setup](docs/ci-cd.md#verification-status).
 
 ```mermaid
 flowchart LR
@@ -48,7 +49,7 @@ flowchart LR
 |---|---|---|
 | Container image | [`Dockerfile`](Dockerfile) | Multi-stage (builder venv → slim runtime), base image pinned by digest, non-root UID 10001, `HEALTHCHECK` |
 | GitHub Actions | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Test matrix, hadolint, cached build, Trivy gate + SARIF, SBOM, OIDC push to ECR; least-privilege `permissions`, concurrency control, SHA-pinned actions |
-| Jenkins | [`Jenkinsfile`](Jenkinsfile) | Same stages for self-hosted CI; ECR push on `main` via Jenkins credentials |
+| Jenkins | [`Jenkinsfile`](Jenkinsfile) | Same stages for self-hosted CI; ECR push on `main` with its own AWS identity (EC2 instance profile, key fallback). *Not yet run on a Jenkins server* |
 | Pipeline docs | [`docs/ci-cd.md`](docs/ci-cd.md) | Diagram, AWS/GitHub setup steps, trade-offs |
 | Decisions | [`docs/adr/`](docs/adr/0001-oidc-for-ci-aws-auth.md) | ADR 0001: OIDC instead of access keys |
 | What's next | [`ROADMAP.md`](ROADMAP.md) | Terraform on AWS, Helm + Argo CD, observability, Ansible |
@@ -67,7 +68,7 @@ flowchart LR
 | **Subscriptions** | Track plans, normalize all billing cycles to monthly cost, upcoming-renewal calendar with total due |
 | **Budgets** | Monthly per-category limits with `ok` / `at_risk` / `warning` / `exceeded` status and month-end spend projection |
 | **Analytics** | Monthly income/expense trend with month-over-month change, category share of spend, ranked top merchants: raw SQL with CTEs and window functions |
-| **Ops** | `/health` probe, request-ID propagation, structured latency logging, Docker + Compose, GitHub Actions + Jenkins pipelines (tests → Dockerfile lint → image scan → SBOM → ECR) |
+| **Ops** | `/health` probe, request-ID propagation, structured latency logging, Docker + Compose, GitHub Actions pipeline (tests → Dockerfile lint → image scan → SBOM → ECR) and a matching Jenkinsfile |
 
 ## Architecture
 
@@ -190,10 +191,11 @@ ruff check . && mypy fintrack
 ## CI/CD
 
 Both [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and the [`Jenkinsfile`](Jenkinsfile)
-run: install → ruff → mypy → pytest (JUnit, 90% coverage gate) → hadolint → Docker build →
+define: install → ruff → mypy → pytest (JUnit, 90% coverage gate) → hadolint → Docker build →
 Trivy scan → push to ECR on `main`. GitHub Actions also produces an SBOM and uploads scan
-results to the Security tab. Setup steps for AWS, GitHub and Jenkins are in
-[`docs/ci-cd.md`](docs/ci-cd.md).
+results to the Security tab. Each pipeline authenticates to AWS with its own identity: GitHub
+OIDC for Actions, an EC2 instance profile for Jenkins. Setup steps, SARIF prerequisites and a
+tested-vs-untested breakdown are in [`docs/ci-cd.md`](docs/ci-cd.md).
 
 ## API overview
 

@@ -1,14 +1,17 @@
 // CI/CD pipeline mirroring .github/workflows/ci.yml (configure a Multibranch Pipeline or a GitHub webhook).
 //
 // Agent requirements: Linux, Python 3.11+, Docker CLI with access to a daemon, AWS CLI v2 (publish stage).
-// Plugins: Pipeline, JUnit, Credentials Binding, CloudBees AWS Credentials.
+// Plugins: Pipeline, JUnit, Credentials Binding; CloudBees AWS Credentials only for the key-based fallback.
 //
-// Jenkins configuration (placeholders, nothing secret lives in this file):
-//   credential  'aws-ecr-push'     AWS credentials for an IAM principal allowed to push to the ECR repo.
-//                                  Preferred: run the agent on EC2 with an instance profile instead and
-//                                  drop the withCredentials wrapper (no long-lived keys at all).
-//   credential  'aws-account-id'   Secret text: the 12-digit AWS account ID.
-//   env vars    AWS_REGION, ECR_REPOSITORY (set below; override per controller/folder if needed).
+// AWS authentication is independent of GitHub Actions. The GitHub role (fintrack-github-ecr-push)
+// trusts only GitHub's OIDC tokens for this repository's main branch, so Jenkins cannot and must not use it.
+// Jenkins uses its own IAM principal, with the same push-only ECR policy:
+//   default    No configuration: the AWS CLI default credential chain, i.e. the EC2 instance profile
+//              of the agent (role e.g. fintrack-jenkins-ecr-push). Short-lived, auto-rotated, no stored keys.
+//   fallback   Set AWS_CREDENTIALS_ID to the ID of a Jenkins "AWS Credentials" entry for a dedicated
+//              IAM user (e.g. fintrack-jenkins). Long-lived keys: rotate them and prefer the default.
+// The account ID is read from STS at run time, so no account-ID credential is needed.
+// Nothing secret lives in this file; see docs/ci-cd.md for the IAM setup.
 pipeline {
     agent any
 
@@ -23,6 +26,7 @@ pipeline {
         PYTHONDONTWRITEBYTECODE = '1'
         AWS_REGION = 'us-east-1'
         ECR_REPOSITORY = 'fintrack'
+        AWS_CREDENTIALS_ID = '' // empty = instance profile; set only for the key-based fallback
         IMAGE = "fintrack:${env.GIT_COMMIT}"
         // Tool images pinned to the same versions the GitHub Actions pipeline uses.
         HADOLINT_IMAGE = 'hadolint/hadolint:v2.16.1'
@@ -101,18 +105,29 @@ pipeline {
         stage('Push to ECR') {
             when { branch 'main' }
             steps {
-                withCredentials([
-                    [$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-ecr-push'],
-                    string(credentialsId: 'aws-account-id', variable: 'AWS_ACCOUNT_ID')
-                ]) {
-                    sh '''
-                        REGISTRY="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+                script {
+                    def push = '''
+                        set -eu
+                        # Record which principal is pushing (audit trail in the build log).
+                        aws sts get-caller-identity --query Arn --output text
+                        ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+                        REGISTRY="$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+                        # Throwaway Docker config so the registry token never persists on the agent.
+                        export DOCKER_CONFIG="$(mktemp -d)"
+                        trap 'rm -rf "$DOCKER_CONFIG"' EXIT
                         aws ecr get-login-password --region "$AWS_REGION" \
                             | docker login --username AWS --password-stdin "$REGISTRY"
                         docker tag "$IMAGE" "$REGISTRY/$ECR_REPOSITORY:$GIT_COMMIT"
                         docker push "$REGISTRY/$ECR_REPOSITORY:$GIT_COMMIT"
-                        docker logout "$REGISTRY"
                     '''
+                    if (env.AWS_CREDENTIALS_ID?.trim()) {
+                        withCredentials([[$class: 'AmazonWebServicesCredentialsBinding',
+                                          credentialsId: env.AWS_CREDENTIALS_ID]]) {
+                            sh push
+                        }
+                    } else {
+                        sh push
+                    }
                 }
             }
         }
