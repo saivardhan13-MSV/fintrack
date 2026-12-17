@@ -1,5 +1,10 @@
 # FinTrack — Personal Finance & Subscription Tracker
 
+[![CI](https://github.com/saivardhan13-MSV/fintrack/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/saivardhan13-MSV/fintrack/actions/workflows/ci.yml)
+![Python 3.11 | 3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
+![Coverage gate](https://img.shields.io/badge/coverage%20gate-90%25-brightgreen)
+![Image scan](https://img.shields.io/badge/image%20scan-Trivy-informational)
+
 A Python web application with an interactive dashboard and REST API for managing income,
 expenses, monthly budgets and recurring bills. It
 **automatically discovers subscriptions hidden in your bank statements**, forecasts
@@ -12,6 +17,40 @@ take up to a minute to wake the server.)
 **Stack:** Python 3.12 · FastAPI · SQLAlchemy 2.0 · PostgreSQL / SQLite · Pydantic v2 ·
 JWT auth · Chart.js dashboard · pytest (58 tests, 98% coverage) · Git · Jenkins CI/CD ·
 Docker · ruff · mypy
+
+**Delivery:** GitHub Actions · Jenkins · multi-stage Docker · hadolint · Trivy · Syft SBOM ·
+GitHub OIDC → AWS IAM · Amazon ECR
+
+---
+
+## Infrastructure & Delivery
+
+Every push runs the same gates in GitHub Actions and Jenkins. Only an image that passes all of
+them, from `main`, is published to Amazon ECR. CI authenticates to AWS with **GitHub OIDC**,
+so no AWS keys are stored anywhere.
+
+```mermaid
+flowchart LR
+    push([push / PR]) --> test["ruff · mypy · pytest<br/>3.11 + 3.12, ≥90% cov"]
+    push --> lint[hadolint]
+    test & lint --> build["Buildx build<br/>GHA layer cache"]
+    build --> scan["Trivy<br/>SARIF → Security tab"]
+    scan --> gate{"fixable<br/>CRITICAL?"}
+    gate -- yes --> fail([fail])
+    gate -- no --> sbom[Syft SBOM]
+    sbom --> main{main?}
+    main -- yes --> ecr["OIDC → STS<br/>push ECR :git-sha"]
+    main -- no --> done([done])
+```
+
+| Piece | Where | Highlights |
+|---|---|---|
+| Container image | [`Dockerfile`](Dockerfile) | Multi-stage (builder venv → slim runtime), base image pinned by digest, non-root UID 10001, `HEALTHCHECK` |
+| GitHub Actions | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Test matrix, hadolint, cached build, Trivy gate + SARIF, SBOM, OIDC push to ECR; least-privilege `permissions`, concurrency control, SHA-pinned actions |
+| Jenkins | [`Jenkinsfile`](Jenkinsfile) | Same stages for self-hosted CI; ECR push on `main` via Jenkins credentials |
+| Pipeline docs | [`docs/ci-cd.md`](docs/ci-cd.md) | Diagram, AWS/GitHub setup steps, trade-offs |
+| Decisions | [`docs/adr/`](docs/adr/0001-oidc-for-ci-aws-auth.md) | ADR 0001: OIDC instead of access keys |
+| What's next | [`ROADMAP.md`](ROADMAP.md) | Terraform on AWS, Helm + Argo CD, observability, Ansible |
 
 ---
 
@@ -27,7 +66,7 @@ Docker · ruff · mypy
 | **Subscriptions** | Track plans, normalize all billing cycles to monthly cost, upcoming-renewal calendar with total due |
 | **Budgets** | Monthly per-category limits with `ok` / `at_risk` / `warning` / `exceeded` status and month-end spend projection |
 | **Analytics** | Monthly income/expense trend with month-over-month change, category share of spend, ranked top merchants: raw SQL with CTEs and window functions |
-| **Ops** | `/health` probe, request-ID propagation, structured latency logging, Docker + Compose, Jenkins pipeline (lint → type check → tests → Docker image) |
+| **Ops** | `/health` probe, request-ID propagation, structured latency logging, Docker + Compose, GitHub Actions + Jenkins pipelines (tests → Dockerfile lint → image scan → SBOM → ECR) |
 
 ## Architecture
 
@@ -147,19 +186,13 @@ pytest
 ruff check . && mypy fintrack
 ```
 
-## CI/CD with Jenkins
+## CI/CD
 
-The [`Jenkinsfile`](Jenkinsfile) defines a declarative pipeline that runs on every push:
-
-1. **Install**: create a virtualenv and install dependencies
-2. **Lint**: `ruff check .`
-3. **Type check**: `mypy fintrack`
-4. **Test**: `pytest`, publishing JUnit results and failing below 90% coverage
-5. **Build Docker image**: on `main` only
-
-To use it, create a *Multibranch Pipeline* job in Jenkins pointing at this repository
-(Linux agent with Python 3.11+ and Docker). A GitHub Actions workflow with the same
-checks is also included in `.github/workflows/ci.yml`.
+Both [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and the [`Jenkinsfile`](Jenkinsfile)
+run: install → ruff → mypy → pytest (JUnit, 90% coverage gate) → hadolint → Docker build →
+Trivy scan → push to ECR on `main`. GitHub Actions also produces an SBOM and uploads scan
+results to the Security tab. Setup steps for AWS, GitHub and Jenkins are in
+[`docs/ci-cd.md`](docs/ci-cd.md).
 
 ## API overview
 
@@ -189,5 +222,5 @@ checks is also included in `.github/workflows/ci.yml`.
 ## Possible extensions
 
 Alembic migrations · Redis caching for reports · rate limiting · refresh tokens ·
-background job for renewal reminder emails · deploy to AWS (ECS Fargate + RDS) ·
-user-facing alerts by email.
+background job for renewal reminder emails · user-facing alerts by email.
+Infrastructure and operations work is planned in [`ROADMAP.md`](ROADMAP.md).

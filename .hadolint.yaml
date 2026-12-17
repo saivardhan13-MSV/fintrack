@@ -1,0 +1,2 @@
+# Shared by GitHub Actions and Jenkins so both pipelines lint the Dockerfile identically.
+failure-threshold: warning
