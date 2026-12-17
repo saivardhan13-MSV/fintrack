@@ -19,6 +19,22 @@ phase ships as its own pull request with docs and, where a real choice was made,
 - Matching Jenkins stages
 - [CI/CD docs](docs/ci-cd.md) and [ADR 0001](docs/adr/0001-oidc-for-ci-aws-auth.md)
 
+**Outcome (verified):** every merge to `main` builds, scans and pushes the image to Amazon ECR
+(`fintrack:<git-sha>`, about 73 MB compressed) with no manual steps and no stored AWS keys.
+
+**Issues found on the first publish, both diagnosed from CloudTrail:**
+
+- *OIDC `AccessDenied`*: GitHub's `sub` claim embeds immutable owner and repository IDs
+  (`repo:<owner>@<id>/<repo>@<id>:ref:...`), so the name-only trust condition never matched.
+  The fix binds the role to the IDs, which also blocks repo-jacking.
+- *Push denied after every layer uploaded*: `docker push` reads the manifest first, which needs
+  `ecr:BatchGetImage`. The policy now grants exactly that one action, scoped to the repository.
+
+**Follow-up surfaced by ECR scan-on-push:** 2 CRITICAL and 17 HIGH findings, all in Debian
+base-image packages (perl, openssl, glibc, util-linux) that the app never invokes and that had no
+fix yet, so the `ignore-unfixed` Trivy gate let them through. They are tracked, not hidden. They
+are addressed in Phase 2 by moving to a distroless base image.
+
 ## Phase 2: Terraform on AWS
 
 Goal: the whole environment is reproducible from code, with reviewed plans before any change.
@@ -40,6 +56,8 @@ Goal: the whole environment is reproducible from code, with reviewed plans befor
   comment; `apply` only from `main` behind a GitHub environment with required reviewers
 - **Maintenance:** Dependabot or Renovate for action SHAs, the base-image digest and Terraform
   providers
+- **Smaller attack surface:** switch the runtime stage to a distroless (or Chainguard) Python
+  base image: no shell, perl or package manager, which removes most base-image CVEs
 
 ## Phase 3: Helm + Argo CD (GitOps)
 
