@@ -113,7 +113,7 @@ aws ecr put-lifecycle-policy --repository-name fintrack --region <REGION> \
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:saivardhan13-MSV/fintrack:ref:refs/heads/main"
+          "token.actions.githubusercontent.com:sub": "repo:saivardhan13-MSV@241673472/fintrack@1437563666:ref:refs/heads/main"
         }
       }
     }
@@ -123,6 +123,9 @@ aws ecr put-lifecycle-policy --repository-name fintrack --region <REGION> \
 
 `ecr-push-policy.json`: push to this one repository, nothing else. `GetAuthorizationToken`
 cannot be scoped to a resource, so it uses `*`.
+`BatchGetImage` is required because `docker push` reads the manifest before writing it;
+without it every layer uploads and then the push fails with `AccessDenied` on `BatchGetImage`.
+The role still cannot pull layers (`GetDownloadUrlForLayer`) or delete anything.
 
 ```json
 {
@@ -139,6 +142,7 @@ cannot be scoped to a resource, so it uses `*`.
       "Effect": "Allow",
       "Action": [
         "ecr:BatchCheckLayerAvailability",
+        "ecr:BatchGetImage",
         "ecr:InitiateLayerUpload",
         "ecr:UploadLayerPart",
         "ecr:CompleteLayerUpload",
@@ -158,6 +162,15 @@ aws iam put-role-policy --role-name fintrack-github-ecr-push \
   --policy-name ecr-push-fintrack \
   --policy-document file://ecr-push-policy.json
 ```
+
+> **The `sub` format includes immutable IDs.** GitHub issues `sub` as
+> `repo:<owner>@<owner-id>/<repo>@<repo-id>:ref:refs/heads/main`. Look up the IDs with
+> `curl -s https://api.github.com/repos/<owner>/<repo> | jq '.owner.id, .id'`. A policy written
+> with the name-only form (`repo:<owner>/<repo>:...`) fails with *Not authorized to perform
+> sts:AssumeRoleWithWebIdentity*. The exact `sub` a run presented is visible in CloudTrail
+> (`AssumeRoleWithWebIdentity` events, `userIdentity.userName`). Binding to IDs also defeats
+> "repo-jacking": a repository re-created under the same name gets a new ID and cannot assume
+> the role.
 
 > Use `StringEquals` on `sub`, never a wildcard like `repo:*`. A loose `sub` lets **any** GitHub
 > repository assume your role.
