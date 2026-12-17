@@ -1,0 +1,27 @@
+# Keep the build context small and free of secrets: only the Dockerfile's COPY sources matter.
+.git
+.github
+.gitignore
+.gitattributes
+.dockerignore
+**/__pycache__
+**/*.pyc
+.venv
+.env
+.env.*
+*.db
+.coverage
+htmlcov
+reports
+.pytest_cache
+.mypy_cache
+.ruff_cache
+tests
+docs
+sample_data
+*.md
+Jenkinsfile
+render.yaml
+docker-compose.yml
+Dockerfile
+.hadolint.yaml
