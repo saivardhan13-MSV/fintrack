@@ -62,8 +62,10 @@ Use GitHub OIDC with a dedicated IAM role, `fintrack-github-ecr-push`:
   `repo:<owner>@<owner-id>/<repo>@<repo-id>:environment:<name>`, which **would break** the branch-scoped trust policy
   until it is updated. This is a deliberate trade-off for now. Moving to environment-scoped trust
   (with required reviewers) is a natural next step once there is a production deployment to gate.
-- Jenkins cannot use GitHub's tokens. Its keyless equivalent is an EC2 agent with an instance
-  profile. Until then, the Jenkins pipeline uses a credentials-store placeholder.
+- Jenkins cannot use GitHub's tokens, and must not share this role. It gets its own principal:
+  an EC2 instance profile by default (keyless), or a dedicated IAM user's keys as an opt-in
+  fallback. That keeps the two pipelines independently auditable and revocable. Not yet set up;
+  see `docs/ci-cd.md`.
 
 ## Alternatives considered
 
