@@ -1,8 +1,13 @@
 # CI/CD pipeline
 
-FinTrack ships through two equivalent pipelines: **GitHub Actions** (`.github/workflows/ci.yml`,
-the primary path) and **Jenkins** (`Jenkinsfile`, for self-hosted environments). Both run the
-same gates in the same order, and both push the image to Amazon ECR **only from `main`**.
+FinTrack defines two pipelines: **GitHub Actions** (`.github/workflows/ci.yml`, the primary path)
+and **Jenkins** (`Jenkinsfile`, for self-hosted environments). They define the same gates in the same
+order, push the image to Amazon ECR **only from `main`**, and authenticate to AWS **independently**
+(see [AWS authentication](#aws-authentication-one-identity-per-pipeline)).
+
+> GitHub Actions has run end to end against real AWS. The Jenkins pipeline is written but **has not
+> been run against a Jenkins server yet**. See [Verification status](#verification-status) for
+> exactly what has been tested and what still requires external setup.
 
 ```mermaid
 flowchart LR
@@ -65,6 +70,21 @@ build, so size regressions are visible in review.
   which is intended.
 - **Publish is skipped, not failed, until AWS is configured.** The `publish` job runs only when the
   `AWS_ROLE_ARN` repository variable is set, so forks and fresh clones stay green.
+
+## AWS authentication: one identity per pipeline
+
+| | GitHub Actions | Jenkins |
+|---|---|---|
+| IAM principal | Role `fintrack-github-ecr-push` | Its own principal: role `fintrack-jenkins-ecr-push` (instance profile), or IAM user `fintrack-jenkins` as a fallback |
+| How it authenticates | GitHub OIDC token → `sts:AssumeRoleWithWebIdentity` | EC2 instance metadata (default credential chain); fallback: access keys in a Jenkins credential |
+| Who can use it | Trust policy: only this repository's `main` branch, matched by immutable IDs | Trust policy: only the EC2 service, so only instances launched with that profile |
+| Credential lifetime | ≤ 1 hour, nothing stored | Instance profile: auto-rotated, nothing stored. Fallback keys: long-lived, rotate them |
+| Permissions | `ecr-push-policy.json` (push to `fintrack` only) | Same policy, attached separately |
+
+Why separate identities: the GitHub role *cannot* be used from Jenkins (its trust policy accepts only
+GitHub's OIDC tokens), and even if it could, sharing it would blur the CloudTrail audit trail and
+mean one revocation breaks both pipelines. Each pipeline can be revoked, audited and scoped on its
+own.
 
 ## Required AWS setup
 
@@ -190,15 +210,116 @@ not a credential):
 
 ## Jenkins configuration
 
-| Item | Kind | Purpose |
-|---|---|---|
-| `aws-ecr-push` | AWS credentials | IAM principal with `ecr-push-policy.json` |
-| `aws-account-id` | Secret text | 12-digit account ID for the registry hostname |
-| `AWS_REGION`, `ECR_REPOSITORY` | env (in `Jenkinsfile`) | override per folder if needed |
+> **Requires external setup; not yet tested.** No Jenkins server or Jenkins IAM principal exists
+> for this project yet.
 
-Jenkins cannot use GitHub's OIDC tokens. The keyless equivalent is running the agent on EC2 with an
-**instance profile** carrying the same push policy, then removing the `withCredentials` wrapper.
-The agent needs Docker (socket access for the hadolint and Trivy containers) and the AWS CLI v2.
+**Agent:** Linux with Python 3.11+, Docker (socket access, for the hadolint and Trivy containers)
+and AWS CLI v2. **Plugins:** Pipeline, JUnit, Credentials Binding; CloudBees AWS Credentials only
+for the key-based fallback.
+
+**Option A (recommended): EC2 instance profile, no stored keys.**
+
+`jenkins-trust-policy.json`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": { "Service": "ec2.amazonaws.com" },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+```
+
+```bash
+aws iam create-role --role-name fintrack-jenkins-ecr-push \
+  --assume-role-policy-document file://jenkins-trust-policy.json
+aws iam put-role-policy --role-name fintrack-jenkins-ecr-push \
+  --policy-name ecr-push-fintrack --policy-document file://ecr-push-policy.json
+aws iam create-instance-profile --instance-profile-name fintrack-jenkins-agent
+aws iam add-role-to-instance-profile --instance-profile-name fintrack-jenkins-agent \
+  --role-name fintrack-jenkins-ecr-push
+# Attach the profile to the agent instance (launch with it, or):
+aws ec2 associate-iam-instance-profile --instance-id <AGENT_INSTANCE_ID> \
+  --iam-instance-profile Name=fintrack-jenkins-agent
+```
+
+Leave `AWS_CREDENTIALS_ID` empty in the `Jenkinsfile`. The AWS CLI then picks up the instance-profile
+credentials automatically. Require IMDSv2 on the agent instance (`--http-tokens required`) so the
+credentials cannot be fetched through a simple SSRF.
+
+**Option B (fallback): dedicated IAM user with access keys.** Create an IAM user `fintrack-jenkins`
+with only `ecr-push-policy.json`, store its keys as a Jenkins *AWS Credentials* entry, and set
+`AWS_CREDENTIALS_ID` to that entry's ID. These keys are long-lived: rotate them, and never reuse
+a personal or admin key.
+
+In both cases the stage logs `aws sts get-caller-identity`, reads the account ID from STS (no
+account-ID credential needed) and uses a throwaway `DOCKER_CONFIG`, so the registry token is not
+left on the agent.
+
+| Setting | Where | Default |
+|---|---|---|
+| `AWS_REGION`, `ECR_REPOSITORY` | `environment` block in `Jenkinsfile` | `us-east-1`, `fintrack` |
+| `AWS_CREDENTIALS_ID` | `environment` block in `Jenkinsfile` | empty (instance profile) |
+
+## GitHub code scanning (SARIF upload) prerequisites
+
+The `Upload SARIF to GitHub Security tab` step (`github/codeql-action/upload-sarif`) needs all of:
+
+1. **Code scanning available for the repository.** Public repositories: available at no cost.
+   Private or internal repositories: requires GitHub Code Security (GitHub Advanced Security).
+   Without it the upload fails.
+2. **Job permissions:** `security-events: write` (to upload). On private repositories also
+   `actions: read`, which lets the action read the run metadata. Both are set on the `image` job only.
+3. **A token that has those permissions.** Pull requests **from forks** receive a read-only
+   `GITHUB_TOKEN`, so the upload step fails there. Same-repository PRs and pushes are fine. Fork PRs
+   would need the upload split into a separate `workflow_run` workflow.
+4. **The SARIF file exists.** The upload runs with `if: always()`, so it still reports scan results
+   when a later step fails. If Trivy itself failed before writing the file, the upload step errors
+   too, which is expected.
+5. A **unique `category`** (`trivy-image`) so these results don't overwrite other analyses, such as
+   CodeQL, if it is added later.
+
+Results appear under **Security → Code scanning**, filtered by tool "Trivy".
+
+## Verification status
+
+What has actually been run, with evidence, versus what is configured but needs external setup.
+Dates are 2026-12-17.
+
+**Tested and observed**
+
+| Item | Evidence |
+|---|---|
+| Lint, mypy, tests (58 passed, 98.25% coverage, 90% gate) | Local runs before every commit, plus the CI `test` job on Python 3.11 and 3.12 |
+| hadolint on the multi-stage Dockerfile | CI `Lint Dockerfile` job passed (run 50111266637 and every later run) |
+| Buildx build with GHA cache | CI `Build, scan and SBOM` job passed on every run since 50111266637 |
+| Trivy gate (fixable CRITICAL) | Passed: no fixable CRITICAL findings at build time |
+| SARIF upload step | Step concluded `success` in runs 50111266637 and 50112547388. The Security-tab contents were not inspected through the API, which needs an authenticated token |
+| Syft SBOM artifact | `sbom-<sha>.spdx.json` (≈330 KB) attached to run 50111266637 |
+| OIDC → ECR push from `main` | Images `6ba96a2`, `84c2e49`, `73a4e9c` in ECR, each 73,274,111 bytes compressed (ECR-reported) |
+| ECR repository settings | Tag immutability `IMMUTABLE`, scan-on-push on, AES-256, lifecycle "keep last 30" (read back with `aws ecr`) |
+| Least-privilege push policy | IAM policy simulator: `BatchGetImage`/`PutImage` allowed; `GetDownloadUrlForLayer`/`DeleteRepository` implicitly denied |
+| Failure diagnosis | Two real failures on the first publish (OIDC `sub` format, missing `BatchGetImage`), both found in CloudTrail and fixed |
+
+**Not tested / requires external setup**
+
+| Item | Status |
+|---|---|
+| Jenkins pipeline (all stages) | Never executed. Needs a Jenkins controller and agent as described above; the Groovy has not been validated by Jenkins |
+| Jenkins AWS identity | Neither `fintrack-jenkins-ecr-push` nor `fintrack-jenkins` exists yet |
+| Image size before vs. after multi-stage | **Not measured.** No container engine was available locally, and the pre-change image was never built. The CI job summary prints the current uncompressed size; no reduction figure is claimed |
+| Container runtime behaviour (`HEALTHCHECK`, UID 10001, writable `/app/data`) | Not run locally; the image was built and scanned but never started |
+| `docker compose` with PostgreSQL | Not run |
+| Security-tab view of Trivy findings | Upload succeeded; viewing requires signing in to GitHub |
+
+**Known open findings:** ECR basic scan-on-push reported 2 CRITICAL (perl `Module::Load`, Debian
+base package), 17 HIGH, 16 MEDIUM and 3 LOW for image `6ba96a2`. These had no fixed Debian package
+at scan time, which is why the `ignore-unfixed` Trivy gate passed. They are tracked in the
+[roadmap](../ROADMAP.md).
 
 ## Trade-offs
 
@@ -223,6 +344,9 @@ IAM setup and a dependency on GitHub's OIDC issuer. See
 failing on it blocks unrelated work. It remains visible in the SARIF report.
 
 **Why multi-stage + digest pinning?** The runtime stage contains only the interpreter, a prebuilt
-virtualenv and the app code: no pip cache and no build tooling. That means a smaller download
-and fewer packages for Trivy to flag. The digest pin makes builds reproducible. The trade-off is
-that base-image security patches arrive only when the digest is bumped deliberately.
+virtualenv and the app code: no pip cache and no build tooling. A smaller image is the expected
+benefit, but it **has not been measured** against the old single-stage image (see Verification
+status). The digest pin makes the *base layer* reproducible. Python dependencies still use version
+ranges in `requirements.txt`, so builds are not fully reproducible until a lock file with hashes
+is added (a roadmap item). The trade-off of pinning is that base-image security patches arrive
+only when the digest is bumped deliberately.
