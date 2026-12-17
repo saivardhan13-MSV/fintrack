@@ -123,6 +123,9 @@ aws ecr put-lifecycle-policy --repository-name fintrack --region <REGION> \
 
 `ecr-push-policy.json`: push to this one repository, nothing else. `GetAuthorizationToken`
 cannot be scoped to a resource, so it uses `*`.
+`BatchGetImage` is required because `docker push` reads the manifest before writing it;
+without it every layer uploads and then the push fails with `AccessDenied` on `BatchGetImage`.
+The role still cannot pull layers (`GetDownloadUrlForLayer`) or delete anything.
 
 ```json
 {
@@ -139,6 +142,7 @@ cannot be scoped to a resource, so it uses `*`.
       "Effect": "Allow",
       "Action": [
         "ecr:BatchCheckLayerAvailability",
+        "ecr:BatchGetImage",
         "ecr:InitiateLayerUpload",
         "ecr:UploadLayerPart",
         "ecr:CompleteLayerUpload",
