@@ -113,7 +113,7 @@ aws ecr put-lifecycle-policy --repository-name fintrack --region <REGION> \
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:saivardhan13-MSV/fintrack:ref:refs/heads/main"
+          "token.actions.githubusercontent.com:sub": "repo:saivardhan13-MSV@241673472/fintrack@1437563666:ref:refs/heads/main"
         }
       }
     }
@@ -158,6 +158,15 @@ aws iam put-role-policy --role-name fintrack-github-ecr-push \
   --policy-name ecr-push-fintrack \
   --policy-document file://ecr-push-policy.json
 ```
+
+> **The `sub` format includes immutable IDs.** GitHub issues `sub` as
+> `repo:<owner>@<owner-id>/<repo>@<repo-id>:ref:refs/heads/main`. Look up the IDs with
+> `curl -s https://api.github.com/repos/<owner>/<repo> | jq '.owner.id, .id'`. A policy written
+> with the name-only form (`repo:<owner>/<repo>:...`) fails with *Not authorized to perform
+> sts:AssumeRoleWithWebIdentity*. The exact `sub` a run presented is visible in CloudTrail
+> (`AssumeRoleWithWebIdentity` events, `userIdentity.userName`). Binding to IDs also defeats
+> "repo-jacking": a repository re-created under the same name gets a new ID and cannot assume
+> the role.
 
 > Use `StringEquals` on `sub`, never a wildcard like `repo:*`. A loose `sub` lets **any** GitHub
 > repository assume your role.
